@@ -1,5 +1,5 @@
-import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { envConfig } from '../config/env';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { supabaseClient } from '../config/supabaseClient';
 import {
   decodeScannedQrString,
   normalizeChileanRut,
@@ -611,8 +611,7 @@ export function createSupabaseCasinoRepository(client: SupabaseClient): CasinoRe
 }
 
 function buildActiveRepository(): CasinoRepository {
-  if (envConfig.isCloudEnabled && envConfig.supabaseUrl && envConfig.supabaseAnonKey) {
-    const supabaseClient = createClient(envConfig.supabaseUrl, envConfig.supabaseAnonKey);
+  if (supabaseClient) {
     return createSupabaseCasinoRepository(supabaseClient);
   }
   return createLocalSyncRepository();

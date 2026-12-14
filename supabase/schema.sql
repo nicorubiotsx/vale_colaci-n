@@ -80,6 +80,49 @@ create unique index if not exists idx_unique_individual_pass_per_day
   where pass_id is not null and quantity = 1;
 
 -- =============================================================================
+-- 6. USUARIOS Y ROLES (admin = oficina/secretaria, portero = celular casino,
+--    casino = concesionario, solo lectura de reportes)
+-- =============================================================================
+create table if not exists public.profiles (
+  id uuid primary key references auth.users(id) on delete cascade,
+  email text,
+  full_name text,
+  role text check (role in ('admin', 'portero', 'casino')), -- NULL = sin acceso hasta que un admin lo asigne
+  created_at timestamptz not null default now()
+);
+
+-- Rol del usuario conectado (security definer evita recursión en las políticas RLS)
+create or replace function public.current_app_role()
+returns text
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select role from public.profiles where id = auth.uid()
+$$;
+
+-- Crea el perfil automáticamente al crear un usuario en Supabase Auth
+create or replace function public.handle_new_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  insert into public.profiles (id, email)
+  values (new.id, new.email)
+  on conflict (id) do nothing;
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute function public.handle_new_user();
+
+-- =============================================================================
 -- FUNCIÓN RPC TRANSACCIONAL ATÓMICA (CANDADO 1 + CANDADO 2 CON ROW LOCKING)
 -- Evita condiciones de carrera incluso si hay 2 celulares escaneando en paralelo
 -- =============================================================================
@@ -94,6 +137,7 @@ create or replace function public.consume_meal_atomic(
 ) returns jsonb
 language plpgsql
 security definer
+set search_path = public
 as $$
 declare
   v_quota public.daily_quotas%rowtype;
@@ -101,6 +145,11 @@ declare
   v_remaining int;
   v_new_log_id uuid;
 begin
+  -- 0. Solo administración y portería pueden descontar raciones
+  if coalesce(public.current_app_role(), '') not in ('admin', 'portero') then
+    return jsonb_build_object('ok', false, 'code', 'FORBIDDEN');
+  end if;
+
   -- 1. Verificar Candado 1 (No repetición del mismo QR individual en el día)
   if p_pass_id is not null and p_quantity = 1 then
     select * into v_existing_log
@@ -180,19 +229,96 @@ begin
 end;
 $$;
 
--- Habilitar Realtime
-alter publication supabase_realtime add table public.daily_quotas;
-alter publication supabase_realtime add table public.meal_logs;
+revoke all on function public.consume_meal_atomic(date, uuid, uuid, text, text, int, text) from public, anon;
+grant execute on function public.consume_meal_atomic(date, uuid, uuid, text, text, int, text) to authenticated;
 
--- Políticas RLS básicas (ajustar con roles autenticados en producción)
+-- Habilitar Realtime (idempotente: se puede volver a ejecutar el script)
+do $$
+begin
+  alter publication supabase_realtime add table public.daily_quotas;
+exception when duplicate_object then null;
+end $$;
+do $$
+begin
+  alter publication supabase_realtime add table public.meal_logs;
+exception when duplicate_object then null;
+end $$;
+do $$
+begin
+  alter publication supabase_realtime add table public.qr_passes;
+exception when duplicate_object then null;
+end $$;
+
+-- =============================================================================
+-- POLÍTICAS RLS POR ROL
+--   admin   -> lee y modifica todo
+--   portero -> lee cupos/pases; descuenta SOLO vía consume_meal_atomic
+--   casino  -> solo lectura de cupos y consumos (sin RUT de trabajadores)
+--   anon    -> sin acceso
+-- =============================================================================
+alter table public.profiles enable row level security;
 alter table public.categories enable row level security;
 alter table public.areas enable row level security;
 alter table public.qr_passes enable row level security;
 alter table public.daily_quotas enable row level security;
 alter table public.meal_logs enable row level security;
 
-create policy "Acceso operativo lectura/escritura" on public.categories for all using (true) with check (true);
-create policy "Acceso operativo lectura/escritura" on public.areas for all using (true) with check (true);
-create policy "Acceso operativo lectura/escritura" on public.qr_passes for all using (true) with check (true);
-create policy "Acceso operativo lectura/escritura" on public.daily_quotas for all using (true) with check (true);
-create policy "Acceso operativo lectura/escritura" on public.meal_logs for all using (true) with check (true);
+-- Eliminar políticas abiertas de la versión anterior
+drop policy if exists "Acceso operativo lectura/escritura" on public.categories;
+drop policy if exists "Acceso operativo lectura/escritura" on public.areas;
+drop policy if exists "Acceso operativo lectura/escritura" on public.qr_passes;
+drop policy if exists "Acceso operativo lectura/escritura" on public.daily_quotas;
+drop policy if exists "Acceso operativo lectura/escritura" on public.meal_logs;
+
+-- profiles
+drop policy if exists "perfil propio o admin" on public.profiles;
+create policy "perfil propio o admin" on public.profiles for select to authenticated
+  using (id = auth.uid() or public.current_app_role() = 'admin');
+drop policy if exists "admin gestiona perfiles" on public.profiles;
+create policy "admin gestiona perfiles" on public.profiles for update to authenticated
+  using (public.current_app_role() = 'admin') with check (public.current_app_role() = 'admin');
+
+-- categories / areas / daily_quotas: lectura para cualquier rol, escritura solo admin
+drop policy if exists "lectura con rol" on public.categories;
+create policy "lectura con rol" on public.categories for select to authenticated
+  using (public.current_app_role() is not null);
+drop policy if exists "admin escribe" on public.categories;
+create policy "admin escribe" on public.categories for all to authenticated
+  using (public.current_app_role() = 'admin') with check (public.current_app_role() = 'admin');
+
+drop policy if exists "lectura con rol" on public.areas;
+create policy "lectura con rol" on public.areas for select to authenticated
+  using (public.current_app_role() is not null);
+drop policy if exists "admin escribe" on public.areas;
+create policy "admin escribe" on public.areas for all to authenticated
+  using (public.current_app_role() = 'admin') with check (public.current_app_role() = 'admin');
+
+drop policy if exists "lectura con rol" on public.daily_quotas;
+create policy "lectura con rol" on public.daily_quotas for select to authenticated
+  using (public.current_app_role() is not null);
+drop policy if exists "admin escribe" on public.daily_quotas;
+create policy "admin escribe" on public.daily_quotas for all to authenticated
+  using (public.current_app_role() = 'admin') with check (public.current_app_role() = 'admin');
+
+-- qr_passes: contiene RUT -> solo admin y portería
+drop policy if exists "lectura admin y porteria" on public.qr_passes;
+create policy "lectura admin y porteria" on public.qr_passes for select to authenticated
+  using (public.current_app_role() in ('admin', 'portero'));
+drop policy if exists "admin escribe" on public.qr_passes;
+create policy "admin escribe" on public.qr_passes for all to authenticated
+  using (public.current_app_role() = 'admin') with check (public.current_app_role() = 'admin');
+
+-- meal_logs: solo lectura; las inserciones pasan por consume_meal_atomic
+drop policy if exists "lectura con rol" on public.meal_logs;
+create policy "lectura con rol" on public.meal_logs for select to authenticated
+  using (public.current_app_role() is not null);
+
+-- =============================================================================
+-- ALTA DE USUARIOS (hacer en el panel de Supabase):
+--   1. Authentication -> Sign In / Providers -> desactivar "Allow new users to sign up"
+--   2. Authentication -> Users -> Add user (correo + contraseña, marcar Auto Confirm)
+--   3. Asignar rol en SQL Editor, por ejemplo:
+--      update public.profiles set role = 'admin'   where email = 'tu-correo@empresa.cl';
+--      update public.profiles set role = 'portero' where email = 'porteria@empresa.cl';
+--      update public.profiles set role = 'casino'  where email = 'casino@empresa.cl';
+-- =============================================================================

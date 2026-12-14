@@ -1,0 +1,10 @@
+{
+  "name": "CeroVales Casino QR",
+  "short_name": "CeroVales",
+  "description": "Control de Casino sin vales de papel mediante QR y cupos diarios por área",
+  "start_url": "/?view=scanner",
+  "display": "standalone",
+  "background_color": "#022c22",
+  "theme_color": "#065f46",
+  "orientation": "portrait"
+}

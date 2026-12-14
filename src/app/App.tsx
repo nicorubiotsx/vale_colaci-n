@@ -289,6 +289,7 @@ export function App() {
             {effectiveTab === 'scanner' && (role === 'admin' || role === 'portero') && (
               <CasinoScannerView
                 quotaDate={quotaDate}
+                userRole={role}
                 categories={categories}
                 areas={areas}
                 passes={passes}

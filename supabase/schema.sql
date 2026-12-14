@@ -232,6 +232,92 @@ $$;
 revoke all on function public.consume_meal_atomic(date, uuid, uuid, text, text, int, text) from public, anon;
 grant execute on function public.consume_meal_atomic(date, uuid, uuid, text, text, int, text) to authenticated;
 
+-- ---------------------------------------------------------------------------
+-- Deshacer / corregir un registro de consumo de comida de forma atómica
+-- ---------------------------------------------------------------------------
+create or replace function public.undo_meal_log_atomic(
+  p_log_id uuid
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_role text := public.current_app_role();
+  v_log public.meal_logs%rowtype;
+begin
+  if v_role not in ('admin', 'portero') then
+    return jsonb_build_object(
+      'ok', false,
+      'code', 'FORBIDDEN',
+      'message', 'Solo administración o portería pueden deshacer registros.'
+    );
+  end if;
+
+  select *
+  into v_log
+  from public.meal_logs
+  where id = p_log_id
+  for update;
+
+  if not found then
+    return jsonb_build_object(
+      'ok', false,
+      'code', 'NOT_FOUND',
+      'message', 'El registro ya fue eliminado o no existe.'
+    );
+  end if;
+
+  if v_role = 'portero' and now() - v_log.scanned_at > interval '90 seconds' then
+    return jsonb_build_object(
+      'ok', false,
+      'code', 'WINDOW_EXPIRED',
+      'message', 'Solo puedes deshacer un escaneo dentro de los primeros 60 segundos.'
+    );
+  end if;
+
+  update public.daily_quotas
+  set
+    almuerzo_used = case
+      when v_log.meal_type = 'almuerzo' then greatest(0, almuerzo_used - v_log.quantity)
+      else almuerzo_used
+    end,
+    colacion_used = case
+      when v_log.meal_type = 'colacion' then greatest(0, colacion_used - v_log.quantity)
+      else colacion_used
+    end
+  where quota_date = v_log.quota_date
+    and area_id = v_log.area_id;
+
+  delete from public.meal_logs where id = p_log_id;
+
+  return jsonb_build_object(
+    'ok', true,
+    'meal_type', v_log.meal_type,
+    'quantity', v_log.quantity,
+    'pass_label', v_log.pass_label
+  );
+end;
+$$;
+
+revoke all on function public.undo_meal_log_atomic(uuid) from public, anon;
+grant execute on function public.undo_meal_log_atomic(uuid) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Ping anti-pausa para Vercel Cron (Supabase free tier)
+-- ---------------------------------------------------------------------------
+create or replace function public.keepalive_ping()
+returns boolean
+language sql
+security definer
+set search_path = public
+as $$
+  select true;
+$$;
+
+grant execute on function public.keepalive_ping() to anon, authenticated;
+
 -- Habilitar Realtime (idempotente: se puede volver a ejecutar el script)
 do $$
 begin

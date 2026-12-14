@@ -1,9 +1,11 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import type { MealType } from '../../../domain/schemas';
 import type {
+  BulkCreatePassRow,
   CreateAreaInput,
   CreateCategoryInput,
   CreatePassInput,
+  UpdatePassInput,
 } from '../../../repositories/casinoRepository';
 import { casinoRepository } from '../../../repositories/supabaseRepository';
 
@@ -16,6 +18,16 @@ export function usePassMutations() {
 
   const createPass = useMutation({
     mutationFn: (input: CreatePassInput) => casinoRepository.createPass(input),
+    onSuccess: invalidate,
+  });
+
+  const updatePass = useMutation({
+    mutationFn: (input: UpdatePassInput) => casinoRepository.updatePass(input),
+    onSuccess: invalidate,
+  });
+
+  const bulkCreatePasses = useMutation({
+    mutationFn: (rows: BulkCreatePassRow[]) => casinoRepository.bulkCreatePasses(rows),
     onSuccess: invalidate,
   });
 
@@ -55,6 +67,8 @@ export function usePassMutations() {
 
   return {
     createPass,
+    updatePass,
+    bulkCreatePasses,
     bulkCreateNumbered,
     toggleActive,
     createCategory,

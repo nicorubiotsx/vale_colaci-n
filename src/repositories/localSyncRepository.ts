@@ -10,6 +10,7 @@ import type {
   MealType,
   QrPass,
   ScanEvaluationResult,
+  UndoMealResult,
 } from '../domain/schemas';
 import {
   INITIAL_AREAS,
@@ -18,6 +19,7 @@ import {
   buildInitialQuotasForToday,
 } from '../domain/seedData';
 import type {
+  BulkCreatePassRow,
   CasinoRepository,
   CasinoSnapshot,
   CreateAreaInput,
@@ -25,6 +27,7 @@ import type {
   CreatePassInput,
   EvaluateScanParams,
   ManualCrewConsumeParams,
+  UpdatePassInput,
   UpsertQuotaInput,
 } from './casinoRepository';
 
@@ -469,6 +472,38 @@ export function createLocalSyncRepository(): CasinoRepository {
       };
     },
 
+    async undoMealLog(logId: string): Promise<UndoMealResult> {
+      const db = loadState();
+      const idx = db.logs.findIndex((l) => l.id === logId);
+      if (idx === -1) {
+        return {
+          ok: false,
+          code: 'NOT_FOUND',
+          message: 'El registro ya fue eliminado o no existe.',
+        };
+      }
+      const log = db.logs[idx]!;
+      const quota = db.quotas.find(
+        (q) => q.quotaDate === log.quotaDate && q.areaId === log.areaId,
+      );
+      if (quota) {
+        if (log.mealType === 'almuerzo') {
+          quota.almuerzoUsed = Math.max(0, quota.almuerzoUsed - log.quantity);
+        } else {
+          quota.colacionUsed = Math.max(0, quota.colacionUsed - log.quantity);
+        }
+        quota.updatedAt = new Date().toISOString();
+      }
+      db.logs.splice(idx, 1);
+      saveState(db);
+      return {
+        ok: true,
+        mealType: log.mealType,
+        quantity: log.quantity,
+        passLabel: log.passLabel,
+      };
+    },
+
     async createPass(input: CreatePassInput): Promise<QrPass> {
       const db = loadState();
       const area = db.areas.find((a) => a.id === input.areaId);
@@ -495,6 +530,49 @@ export function createLocalSyncRepository(): CasinoRepository {
       db.passes.push(newPass);
       saveState(db);
       return newPass;
+    },
+
+    async updatePass(input: UpdatePassInput): Promise<QrPass> {
+      const db = loadState();
+      const existing = db.passes.find((p) => p.id === input.passId);
+      if (!existing) {
+        throw new Error('El pase que intentas editar no existe.');
+      }
+      existing.categoryId = input.categoryId;
+      existing.areaId = input.areaId;
+      existing.label = input.label.trim();
+      existing.rut = input.rut ? normalizeChileanRut(input.rut) : null;
+      existing.passType = input.passType;
+      existing.defaultMeal = input.defaultMeal;
+      saveState(db);
+      return { ...existing };
+    },
+
+    async bulkCreatePasses(rows: BulkCreatePassRow[]): Promise<QrPass[]> {
+      const db = loadState();
+      const created: QrPass[] = [];
+      for (const row of rows) {
+        const area = db.areas.find((a) => a.id === row.areaId);
+        const prefix = area?.code ?? 'CAS';
+        const seq = String(
+          db.passes.filter((p) => p.areaId === row.areaId).length + 1,
+        ).padStart(3, '0');
+        const pass: QrPass = {
+          id: createId('pass'),
+          qrToken: `${prefix}-${seq}`.toUpperCase(),
+          categoryId: row.categoryId,
+          areaId: row.areaId,
+          label: row.label.trim(),
+          rut: row.rut ? normalizeChileanRut(row.rut) : null,
+          passType: row.passType,
+          defaultMeal: row.defaultMeal,
+          active: true,
+        };
+        db.passes.push(pass);
+        created.push(pass);
+      }
+      saveState(db);
+      return created;
     },
 
     async bulkCreateNumberedPasses(
@@ -575,6 +653,14 @@ export function createLocalSyncRepository(): CasinoRepository {
       return () => {
         localListeners.delete(onChange);
       };
+    },
+
+    getOfflinePendingCount(): number {
+      return 0;
+    },
+
+    async flushOfflineQueue(): Promise<{ synced: number; failed: number }> {
+      return { synced: 0, failed: 0 };
     },
   };
 }

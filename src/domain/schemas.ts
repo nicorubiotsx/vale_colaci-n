@@ -95,6 +95,7 @@ export type ScanEvaluationResult =
       readonly categoryColor: string;
       readonly remainingInArea: number;
       readonly log: MealLog;
+      readonly offlineQueued?: boolean;
     }
   | {
       readonly status: 'NEEDS_MEAL_CHOICE';
@@ -119,6 +120,19 @@ export type ScanEvaluationResult =
       readonly detail: string;
       readonly passLabel?: string;
       readonly areaName?: string;
+    };
+
+export type UndoMealResult =
+  | {
+      readonly ok: true;
+      readonly mealType: MealType;
+      readonly quantity: number;
+      readonly passLabel: string;
+    }
+  | {
+      readonly ok: false;
+      readonly code: 'FORBIDDEN' | 'NOT_FOUND' | 'WINDOW_EXPIRED' | 'ERROR';
+      readonly message: string;
     };
 
 export function getTodayIsoDate(): string {

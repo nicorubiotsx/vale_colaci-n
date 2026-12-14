@@ -7,6 +7,7 @@ import type {
   PassType,
   QrPass,
   ScanEvaluationResult,
+  UndoMealResult,
 } from '../domain/schemas';
 
 export type QueueMode = 'auto' | 'almuerzo' | 'colacion';
@@ -26,6 +27,25 @@ export interface CreatePassInput {
   readonly passType: PassType;
   readonly defaultMeal: MealType | null;
   readonly customToken?: string;
+}
+
+export interface UpdatePassInput {
+  readonly passId: string;
+  readonly categoryId: string;
+  readonly areaId: string;
+  readonly label: string;
+  readonly rut: string | null;
+  readonly passType: PassType;
+  readonly defaultMeal: MealType | null;
+}
+
+export interface BulkCreatePassRow {
+  readonly categoryId: string;
+  readonly areaId: string;
+  readonly label: string;
+  readonly rut: string | null;
+  readonly passType: PassType;
+  readonly defaultMeal: MealType | null;
 }
 
 export interface CreateAreaInput {
@@ -83,7 +103,10 @@ export interface CasinoRepository {
   ): Promise<DailyQuota>;
   evaluateAndConsumeQr(params: EvaluateScanParams): Promise<ScanEvaluationResult>;
   consumeCrewBatch(params: ManualCrewConsumeParams): Promise<ScanEvaluationResult>;
+  undoMealLog(logId: string): Promise<UndoMealResult>;
   createPass(input: CreatePassInput): Promise<QrPass>;
+  updatePass(input: UpdatePassInput): Promise<QrPass>;
+  bulkCreatePasses(rows: BulkCreatePassRow[]): Promise<QrPass[]>;
   bulkCreateNumberedPasses(
     categoryId: string,
     areaId: string,
@@ -95,4 +118,6 @@ export interface CasinoRepository {
   createCategory(input: CreateCategoryInput): Promise<Category>;
   createArea(input: CreateAreaInput): Promise<Area>;
   subscribeToChanges(onChange: () => void): () => void;
+  getOfflinePendingCount(): number;
+  flushOfflineQueue(): Promise<{ synced: number; failed: number }>;
 }

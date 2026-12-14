@@ -1,3 +1,4 @@
+import JSZip from 'jszip';
 import QRCode from 'qrcode';
 import { encodePassQrPayload } from '../../../domain/qrPayload';
 import type { Area, Category, QrPass } from '../../../domain/schemas';
@@ -14,19 +15,16 @@ export async function generateQrDataUrl(qrToken: string): Promise<string> {
   });
 }
 
-/**
- * Genera una tarjeta PNG lista para enviar por WhatsApp al trabajador (600x780 px).
- */
-export async function downloadWhatsappPassCardPng(
+async function drawWhatsappPassCardCanvas(
   pass: QrPass,
   category: Category,
   area: Area,
-): Promise<void> {
+): Promise<HTMLCanvasElement | null> {
   const canvas = document.createElement('canvas');
   canvas.width = 600;
   canvas.height = 780;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return;
+  if (!ctx) return null;
 
   // Fondo blanco redondeado
   ctx.fillStyle = '#f8fafc';
@@ -84,8 +82,82 @@ export async function downloadWhatsappPassCardPng(
   ctx.font = 'bold 16px monospace';
   ctx.fillText(`CÓDIGO: ${pass.qrToken} · USO PERSONAL DIARIO`, 300, 735);
 
+  return canvas;
+}
+
+/**
+ * Genera el PNG en memoria (Blob) de una tarjeta WhatsApp (600x780 px).
+ */
+export async function renderWhatsappPassCardBlob(
+  pass: QrPass,
+  category: Category,
+  area: Area,
+): Promise<Blob | null> {
+  const canvas = await drawWhatsappPassCardCanvas(pass, category, area);
+  if (!canvas) return null;
+  return new Promise<Blob | null>((resolve) => {
+    canvas.toBlob((blob) => resolve(blob), 'image/png');
+  });
+}
+
+function sanitizeFileSegment(raw: string): string {
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+/**
+ * Genera una tarjeta PNG lista para enviar por WhatsApp al trabajador (600x780 px).
+ */
+export async function downloadWhatsappPassCardPng(
+  pass: QrPass,
+  category: Category,
+  area: Area,
+): Promise<void> {
+  const canvas = await drawWhatsappPassCardCanvas(pass, category, area);
+  if (!canvas) return;
+
   const link = document.createElement('a');
-  link.download = `Pase_QR_${pass.qrToken}_${pass.label.replace(/\s+/g, '_')}.png`;
+  link.download = `Pase_QR_${pass.qrToken}_${sanitizeFileSegment(pass.label)}.png`;
   link.href = canvas.toDataURL('image/png');
   link.click();
+}
+
+/**
+ * Empaqueta múltiples tarjetas PNG WhatsApp en un archivo ZIP descargable.
+ */
+export async function downloadPassesZip(
+  entries: Array<{ pass: QrPass; category: Category; area: Area }>,
+  zipFileName = 'Tarjetas_QR_WhatsApp.zip',
+): Promise<number> {
+  if (entries.length === 0) return 0;
+  const zip = new JSZip();
+  let count = 0;
+
+  for (const entry of entries) {
+    const blob = await renderWhatsappPassCardBlob(
+      entry.pass,
+      entry.category,
+      entry.area,
+    );
+    if (!blob) continue;
+    const catFolder = sanitizeFileSegment(entry.category.name) || 'General';
+    const areaFolder = sanitizeFileSegment(entry.area.name) || 'Area';
+    const fileName = `Pase_QR_${entry.pass.qrToken}_${sanitizeFileSegment(entry.pass.label) || 'Trabajador'}.png`;
+    zip.file(`${catFolder}/${areaFolder}/${fileName}`, blob);
+    count += 1;
+  }
+
+  if (count === 0) return 0;
+
+  const content = await zip.generateAsync({ type: 'blob' });
+  const url = URL.createObjectURL(content);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = zipFileName;
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+  return count;
 }

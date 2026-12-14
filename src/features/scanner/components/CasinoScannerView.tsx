@@ -4,14 +4,19 @@ import {
   Camera,
   CameraOff,
   CheckCircle2,
+  CloudOff,
   Flashlight,
+  RefreshCw,
+  RotateCcw,
   Sandwich,
   ShieldAlert,
   Sparkles,
   Users,
   Utensils,
+  WifiOff,
   Zap,
 } from 'lucide-react';
+import type { AppRole } from '../../auth/hooks/useAuth';
 import { encodePassQrPayload } from '../../../domain/qrPayload';
 import type {
   Area,
@@ -24,11 +29,14 @@ import type {
 } from '../../../domain/schemas';
 import type { QueueMode } from '../../../repositories/casinoRepository';
 import { casinoRepository } from '../../../repositories/supabaseRepository';
+import { useOfflineSync } from '../hooks/useOfflineSync';
 import { useQrCameraScanner } from '../hooks/useQrCameraScanner';
 import { useScanSound } from '../hooks/useScanSound';
+import { isOfflineLogId } from '../utils/offlineQueue';
 
 interface CasinoScannerViewProps {
   readonly quotaDate: string;
+  readonly userRole: AppRole;
   readonly categories: Category[];
   readonly areas: Area[];
   readonly passes: QrPass[];
@@ -36,8 +44,11 @@ interface CasinoScannerViewProps {
   readonly recentLogs: MealLog[];
 }
 
+const PORTERO_UNDO_WINDOW_MS = 60_000;
+
 export function CasinoScannerView({
   quotaDate,
+  userRole,
   categories,
   areas,
   passes,
@@ -46,6 +57,15 @@ export function CasinoScannerView({
 }: CasinoScannerViewProps) {
   const queryClient = useQueryClient();
   const { feedbackApproved, feedbackChoiceNeeded, feedbackRejected } = useScanSound();
+  const {
+    isOnline,
+    pendingCount,
+    isSyncing,
+    lastSyncInfo,
+    clearSyncInfo,
+    refreshPendingCount,
+    syncNow,
+  } = useOfflineSync();
 
   const cameraEnabled = true;
   const [queueMode, setQueueMode] = useState<QueueMode>('auto');
@@ -58,19 +78,78 @@ export function CasinoScannerView({
   const [manualQuantity, setManualQuantity] = useState<number>(1);
   const [manualResponsible, setManualResponsible] = useState<string>('');
   const [showSimulator, setShowSimulator] = useState(false);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [undoingLogId, setUndoingLogId] = useState<string | null>(null);
+  const [undoFeedback, setUndoFeedback] = useState<{ ok: boolean; message: string } | null>(
+    null,
+  );
 
   const isBlockingChoice =
     lastResult?.status === 'NEEDS_MEAL_CHOICE' ||
     lastResult?.status === 'NEEDS_CREW_QUANTITY';
 
-  // Auto-limpiar banner verde/rojo después de 2.4 seg para mantener vista limpia
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    if (!undoFeedback) return;
+    const timer = window.setTimeout(() => {
+      setUndoFeedback(null);
+    }, 3500);
+    return () => window.clearTimeout(timer);
+  }, [undoFeedback]);
+
+  // Auto-limpiar banner verde/rojo (3.8s para aprobado con opción Deshacer, 2.4s rechazado)
   useEffect(() => {
     if (!lastResult || isBlockingChoice) return;
+    const timeoutMs = lastResult.status === 'APPROVED' ? 3800 : 2400;
     const timer = window.setTimeout(() => {
       setLastResult(null);
-    }, 2400);
+    }, timeoutMs);
     return () => window.clearTimeout(timer);
   }, [lastResult, isBlockingChoice]);
+
+  function getUndoSecondsLeft(log: MealLog): number | null {
+    if (userRole === 'admin') return null;
+    if (userRole !== 'portero') return 0;
+    const elapsed = nowMs - new Date(log.scannedAt).getTime();
+    return Math.max(0, Math.ceil((PORTERO_UNDO_WINDOW_MS - elapsed) / 1000));
+  }
+
+  function canUndoLog(log: MealLog): boolean {
+    if (userRole === 'admin') return true;
+    if (userRole !== 'portero') return false;
+    const secsLeft = getUndoSecondsLeft(log);
+    return secsLeft !== null && secsLeft > 0;
+  }
+
+  async function handleUndoLog(logId: string) {
+    setUndoingLogId(logId);
+    try {
+      const res = await casinoRepository.undoMealLog(logId);
+      refreshPendingCount();
+      if (res.ok) {
+        if (lastResult?.status === 'APPROVED' && lastResult.log.id === logId) {
+          setLastResult(null);
+        }
+        setUndoFeedback({
+          ok: true,
+          message: `Anulado: ${res.passLabel} (${res.quantity}x ${
+            res.mealType === 'almuerzo' ? 'Almuerzo' : 'Colación'
+          })`,
+        });
+        void queryClient.invalidateQueries({ queryKey: ['casino-snapshot'] });
+      } else {
+        setUndoFeedback({ ok: false, message: res.message });
+      }
+    } finally {
+      setUndoingLogId(null);
+    }
+  }
 
   const handleQrEvaluated = useCallback(
     async (
@@ -86,6 +165,7 @@ export function CasinoScannerView({
         explicitQuantity,
       });
 
+      refreshPendingCount();
       setLastResult(evaluation);
 
       if (evaluation.status === 'APPROVED') {
@@ -106,6 +186,7 @@ export function CasinoScannerView({
     [
       quotaDate,
       queueMode,
+      refreshPendingCount,
       feedbackApproved,
       feedbackChoiceNeeded,
       feedbackRejected,
@@ -141,6 +222,7 @@ export function CasinoScannerView({
       quantity: manualQuantity,
       responsibleLabel: manualResponsible.trim() || 'Ingreso Manual Portería',
     });
+    refreshPendingCount();
     setShowCrewModal(false);
     setManualResponsible('');
     setManualQuantity(1);
@@ -155,6 +237,87 @@ export function CasinoScannerView({
 
   return (
     <div className="mx-auto max-w-lg space-y-4">
+      {/* Banner de Conectividad / Cola Offline */}
+      {(!isOnline || pendingCount > 0 || lastSyncInfo) && (
+        <div
+          className={`rounded-2xl border p-3 text-xs shadow-xs ${
+            !isOnline
+              ? 'border-amber-300 bg-amber-50 text-amber-950'
+              : pendingCount > 0
+                ? 'border-sky-300 bg-sky-50 text-sky-950'
+                : 'border-emerald-300 bg-emerald-50 text-emerald-950'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-bold">
+              {!isOnline ? (
+                <>
+                  <WifiOff className="h-4 w-4 shrink-0 text-amber-700" />
+                  <span>
+                    Modo Offline Activo — Escaneando contra caché local
+                    {pendingCount > 0 ? ` (${pendingCount} pendiente${pendingCount > 1 ? 's' : ''})` : ''}
+                  </span>
+                </>
+              ) : pendingCount > 0 ? (
+                <>
+                  <CloudOff className="h-4 w-4 shrink-0 text-sky-700" />
+                  <span>
+                    {pendingCount} ingreso{pendingCount > 1 ? 's' : ''} guardado
+                    {pendingCount > 1 ? 's' : ''} sin internet esperando sincronizar
+                  </span>
+                </>
+              ) : (
+                <>
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" />
+                  <span>{lastSyncInfo}</span>
+                </>
+              )}
+            </div>
+
+            {isOnline && pendingCount > 0 && (
+              <button
+                type="button"
+                disabled={isSyncing}
+                onClick={() => void syncNow()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-sky-700 px-3 py-1.5 text-[11px] font-extrabold text-white hover:bg-sky-800 disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                {isSyncing ? 'Sincronizando...' : 'Sincronizar ahora'}
+              </button>
+            )}
+
+            {isOnline && pendingCount === 0 && lastSyncInfo && (
+              <button
+                type="button"
+                onClick={clearSyncInfo}
+                className="rounded-lg px-2 py-0.5 text-[11px] font-bold text-emerald-800 hover:bg-emerald-100"
+              >
+                Cerrar
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Aviso de Deshacer */}
+      {undoFeedback && (
+        <div
+          className={`flex items-center justify-between rounded-2xl border px-3.5 py-2.5 text-xs font-bold shadow-xs ${
+            undoFeedback.ok
+              ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
+              : 'border-red-300 bg-red-50 text-red-900'
+          }`}
+        >
+          <span>{undoFeedback.message}</span>
+          <button
+            type="button"
+            onClick={() => setUndoFeedback(null)}
+            className="ml-2 text-[11px] underline opacity-75"
+          >
+            OK
+          </button>
+        </div>
+      )}
       {/* Selector rápido de Fila para 0 toques en hora punta */}
       <div className="rounded-2xl bg-slate-900 p-3 text-white shadow-md">
         <div className="mb-2 flex items-center justify-between text-xs text-slate-300">
@@ -273,22 +436,46 @@ export function CasinoScannerView({
               lastResult.mealType === 'almuerzo' ? 'bg-emerald-600' : 'bg-amber-600'
             }`}
           >
-            <div className="flex items-center gap-3">
-              <CheckCircle2 className="h-11 w-11 shrink-0 text-white" />
-              <div>
-                <p className="text-xs font-extrabold tracking-wider uppercase opacity-90">
-                  ACCESO AUTORIZADO · {lastResult.categoryName}
-                </p>
-                <p className="text-2xl font-black tracking-tight">
-                  {lastResult.mealType === 'almuerzo'
-                    ? '🍽️ ALMUERZO'
-                    : '🥪 COLACIÓN MEJORADA'}
-                </p>
-                <p className="text-sm font-bold">
-                  {lastResult.passLabel} — Área {lastResult.areaName} (Quedan{' '}
-                  {lastResult.remainingInArea})
-                </p>
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <CheckCircle2 className="h-11 w-11 shrink-0 text-white" />
+                <div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <p className="text-xs font-extrabold tracking-wider uppercase opacity-90">
+                      ACCESO AUTORIZADO · {lastResult.categoryName}
+                    </p>
+                    {lastResult.offlineQueued && (
+                      <span className="rounded-full bg-black/25 px-2 py-0.5 text-[10px] font-black uppercase">
+                        Guardado Offline · Pendiente Sync
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-2xl font-black tracking-tight">
+                    {lastResult.mealType === 'almuerzo'
+                      ? '🍽️ ALMUERZO'
+                      : '🥪 COLACIÓN MEJORADA'}
+                  </p>
+                  <p className="text-sm font-bold">
+                    {lastResult.passLabel} — Área {lastResult.areaName} (Quedan{' '}
+                    {lastResult.remainingInArea})
+                  </p>
+                </div>
               </div>
+
+              {canUndoLog(lastResult.log) && (
+                <button
+                  type="button"
+                  disabled={undoingLogId === lastResult.log.id}
+                  onClick={() => void handleUndoLog(lastResult.log.id)}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-white/20 px-3 py-2 text-xs font-black text-white backdrop-blur-xs hover:bg-white/30 active:scale-95 disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  {(() => {
+                    const secs = getUndoSecondsLeft(lastResult.log);
+                    return secs !== null ? `Deshacer (${secs}s)` : 'Deshacer';
+                  })()}
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -427,8 +614,8 @@ export function CasinoScannerView({
         )}
       </div>
 
-      {/* Acciones rápidas de Portería: Cuadrilla sin QR y Simulador de Pruebas */}
-      <div className="grid grid-cols-2 gap-2.5">
+      {/* Acciones rápidas de Portería: Cuadrilla sin QR y Simulador de Pruebas (solo Admin) */}
+      <div className={`grid gap-2.5 ${userRole === 'admin' ? 'grid-cols-2' : 'grid-cols-1'}`}>
         <button
           type="button"
           onClick={() => setShowCrewModal((v) => !v)}
@@ -438,14 +625,16 @@ export function CasinoScannerView({
           Cuadrilla / Olvidó QR
         </button>
 
-        <button
-          type="button"
-          onClick={() => setShowSimulator((v) => !v)}
-          className="inline-flex items-center justify-center gap-2 rounded-2xl border border-indigo-200 bg-indigo-50 px-3 py-3 text-xs font-bold text-indigo-900 shadow-xs hover:bg-indigo-100"
-        >
-          <Sparkles className="h-4 w-4 text-indigo-700" />
-          Simular Lectura QR
-        </button>
+        {userRole === 'admin' && (
+          <button
+            type="button"
+            onClick={() => setShowSimulator((v) => !v)}
+            className="inline-flex items-center justify-center gap-2 rounded-2xl border border-indigo-200 bg-indigo-50 px-3 py-3 text-xs font-bold text-indigo-900 shadow-xs hover:bg-indigo-100"
+          >
+            <Sparkles className="h-4 w-4 text-indigo-700" />
+            Simular Lectura QR
+          </button>
+        )}
       </div>
 
       {/* Modal de Descuento Manual / Cuadrilla */}
@@ -534,8 +723,8 @@ export function CasinoScannerView({
         </div>
       )}
 
-      {/* Simulador interactivo para probar desde PC los candados antifraude en 1 clic */}
-      {showSimulator && (
+      {/* Simulador interactivo para probar desde PC los candados antifraude en 1 clic (solo Admin) */}
+      {userRole === 'admin' && showSimulator && (
         <div className="rounded-2xl border border-indigo-200 bg-indigo-50/70 p-4">
           <p className="text-xs font-extrabold text-indigo-950 uppercase">
             Simulador de Escaneo en Puerta (Prueba Candado 1 y Candado 2)
@@ -588,14 +777,22 @@ export function CasinoScannerView({
                 minute: '2-digit',
                 second: '2-digit',
               });
+              const undoAllowed = canUndoLog(log);
+              const secsLeft = getUndoSecondsLeft(log);
+              const isOfflinePending = isOfflineLogId(log.id);
               return (
                 <li
                   key={log.id}
-                  className="flex items-center justify-between py-2 text-xs"
+                  className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs"
                 >
                   <div>
                     <span className="font-bold text-slate-900">{log.passLabel}</span>
                     <span className="ml-1.5 text-slate-500">({area?.name ?? 'Área'})</span>
+                    {isOfflinePending && (
+                      <span className="ml-1.5 rounded-full bg-sky-100 px-1.5 py-0.5 text-[10px] font-bold text-sky-800">
+                        Pendiente Sync
+                      </span>
+                    )}
                   </div>
                   <div className="flex items-center gap-2">
                     <span
@@ -608,6 +805,18 @@ export function CasinoScannerView({
                       {log.mealType === 'almuerzo' ? 'Almuerzo' : 'Colación'}
                     </span>
                     <span className="font-mono text-slate-400">{time}</span>
+                    {undoAllowed && (
+                      <button
+                        type="button"
+                        disabled={undoingLogId === log.id}
+                        onClick={() => void handleUndoLog(log.id)}
+                        title="Deshacer / corregir ingreso"
+                        className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2 py-0.5 text-[11px] font-bold text-red-700 hover:bg-red-100 disabled:opacity-50"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        {secsLeft !== null ? `${secsLeft}s` : 'Deshacer'}
+                      </button>
+                    )}
                   </div>
                 </li>
               );
